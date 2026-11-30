@@ -1,0 +1,47 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>摄像头手势魔法</title>
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<canvas id="stage"></canvas>
+
+<div id="hud">
+  <div class="row"><span class="label">手势</span><span id="hud-gesture">等待中</span></div>
+  <div class="row"><span class="label">法术</span><span id="hud-spell">无</span></div>
+  <div id="hud-mode">鼠标演示模式</div>
+</div>
+
+<div id="cam-box" class="hidden">
+  <video id="cam" playsinline muted></video>
+  <canvas id="cam-overlay"></canvas>
+</div>
+
+<div id="hint">
+  <span><b>1</b> 斩切</span><span><b>2</b> 火焰</span><span><b>3</b> 黑洞</span><span><b>4</b> 时间倒流</span><span><b>R</b> 重置</span><span>鼠标拖拽也可斩切</span>
+</div>
+
+<div id="toast" class="hidden"></div>
+
+<div id="start">
+  <div class="panel">
+    <svg width="64" height="64" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round">
+      <path d="M18 11V6a2 2 0 0 0-4 0v5"/><path d="M14 10V4a2 2 0 0 0-4 0v6"/><path d="M10 10.5V6a2 2 0 0 0-4 0v8"/>
+      <path d="M18 8a2 2 0 1 1 4 0v6a8 8 0 0 1-8 8h-2c-2.8 0-4.5-.86-5.99-2.34l-3.6-3.6a2 2 0 0 1 2.83-2.82L7 15"/>
+    </svg>
+    <h1>摄像头手势魔法</h1>
+    <p>对着摄像头比划手势，挥手斩楼、推掌放火、握拳召唤黑洞、食指逆时针画圈让时间倒流。</p>
+    <div class="btns">
+      <button id="btn-cam" class="primary">开启摄像头</button>
+      <button id="btn-mouse">鼠标演示模式</button>
+    </div>
+    <p class="small">摄像头画面只在本机浏览器里处理，不上传任何服务器。</p>
+  </div>
+</div>
+
+<script type="module" src="js/main.js"></script>
+</body>
+</html>
