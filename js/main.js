@@ -1,501 +1,709 @@
-// 摄像头手势魔法 - 主场景（Canvas 2D）
+// 摄像头手势魔法 - Three.js 3D 版
+import * as THREE from 'three';
+import { GLTFLoader } from 'three/addons/loaders/GLTFLoader.js';
+import { RGBELoader } from 'three/addons/loaders/RGBELoader.js';
+import { EffectComposer } from 'three/addons/postprocessing/EffectComposer.js';
+import { RenderPass } from 'three/addons/postprocessing/RenderPass.js';
+import { UnrealBloomPass } from 'three/addons/postprocessing/UnrealBloomPass.js';
+import { ShaderPass } from 'three/addons/postprocessing/ShaderPass.js';
+import { AfterimagePass } from 'three/addons/postprocessing/AfterimagePass.js';
+import { OutputPass } from 'three/addons/postprocessing/OutputPass.js';
 import { GestureBrain, startCamera } from './hand.js';
 
-const canvas = document.getElementById('stage');
-const ctx = canvas.getContext('2d');
 const $ = id => document.getElementById(id);
 const rand = (a, b) => a + Math.random() * (b - a);
-const rot = (x, y, a) => ({ x: x * Math.cos(a) - y * Math.sin(a), y: x * Math.sin(a) + y * Math.cos(a) });
+const pick = arr => arr[Math.floor(Math.random() * arr.length)];
+const TILE = 1.6;
+const BONES = [[0,1],[1,2],[2,3],[3,4],[0,5],[5,6],[6,7],[7,8],[5,9],[9,10],[10,11],[11,12],
+  [9,13],[13,14],[14,15],[15,16],[13,17],[17,18],[18,19],[19,20],[0,17]];
+
+// ---------- 渲染器 / 场景 ----------
+const renderer = new THREE.WebGLRenderer({ antialias: false, powerPreference: 'high-performance' });
+renderer.setPixelRatio(Math.min(window.devicePixelRatio, 1.5));
+renderer.setSize(window.innerWidth, window.innerHeight);
+renderer.toneMapping = THREE.ACESFilmicToneMapping;
+renderer.toneMappingExposure = 0.75;
+renderer.shadowMap.enabled = true;
+renderer.shadowMap.type = THREE.PCFSoftShadowMap;
+renderer.localClippingEnabled = true;
+$('stage').appendChild(renderer.domElement);
+
+const scene = new THREE.Scene();
+scene.fog = new THREE.FogExp2(0x2c2238, 0.02);
+const camera = new THREE.PerspectiveCamera(36, window.innerWidth / window.innerHeight, 0.1, 200);
+const LOOK = new THREE.Vector3(0, 4.8, 0);
+
+scene.add(new THREE.HemisphereLight(0xffb98a, 0x1a1630, 0.5));
+const sun = new THREE.DirectionalLight(0xffa36b, 1.6);
+sun.position.set(-14, 9, -10);
+sun.castShadow = true;
+sun.shadow.mapSize.set(2048, 2048);
+Object.assign(sun.shadow.camera, { left: -16, right: 16, top: 16, bottom: -16, near: 1, far: 50 });
+sun.shadow.bias = -0.0005;
+scene.add(sun);
+
+const fireLight = new THREE.PointLight(0xff7a2a, 0, 14, 1.4);
+scene.add(fireLight);
+const holeLight = new THREE.PointLight(0xa070ff, 0, 12, 1.4);
+scene.add(holeLight);
+
+// ---------- 后处理 ----------
+const composer = new EffectComposer(renderer);
+composer.addPass(new RenderPass(scene, camera));
+const lensPass = new ShaderPass({
+  uniforms: { tDiffuse: { value: null }, uCenter: { value: new THREE.Vector2(0.5, 0.5) }, uRadius: { value: 0.1 }, uStrength: { value: 0 }, uAspect: { value: 1 } },
+  vertexShader: 'varying vec2 vUv; void main(){ vUv = uv; gl_Position = projectionMatrix * modelViewMatrix * vec4(position,1.0); }',
+  fragmentShader: `uniform sampler2D tDiffuse; uniform vec2 uCenter; uniform float uRadius, uStrength, uAspect; varying vec2 vUv;
+    void main(){
+      vec2 d = vUv - uCenter; d.x *= uAspect; float r = length(d) + 1e-4;
+      float k = uStrength * uRadius * uRadius;
+      vec2 off = d / r * min(k / r, r * 0.95);
+      off.x /= uAspect;
+      vec4 c = texture2D(tDiffuse, vUv - off);
+      float hole = smoothstep(uRadius * 0.32, uRadius * 0.4, r);
+      c.rgb *= mix(1.0, hole, step(0.001, uStrength));
+      float ring = exp(-pow((r - uRadius * 0.42) / (uRadius * 0.03), 2.0)) * uStrength;
+      c.rgb += vec3(1.0, 0.75, 0.5) * ring * 1.5;
+      gl_FragColor = c;
+    }`,
+});
+composer.addPass(lensPass);
+const bloom = new UnrealBloomPass(new THREE.Vector2(window.innerWidth, window.innerHeight), 0.75, 0.5, 0.88);
+composer.addPass(bloom);
+const afterimage = new AfterimagePass(0);
+composer.addPass(afterimage);
+const rewindPass = new ShaderPass({
+  uniforms: { tDiffuse: { value: null }, uAmt: { value: 0 }, uTime: { value: 0 } },
+  vertexShader: 'varying vec2 vUv; void main(){ vUv = uv; gl_Position = projectionMatrix * modelViewMatrix * vec4(position,1.0); }',
+  fragmentShader: `uniform sampler2D tDiffuse; uniform float uAmt, uTime; varying vec2 vUv;
+    void main(){
+      vec2 d = vUv - 0.5; float o = 0.012 * uAmt * length(d) * 2.0;
+      vec3 c = vec3(texture2D(tDiffuse, vUv + d * o * 4.0).r, texture2D(tDiffuse, vUv).g, texture2D(tDiffuse, vUv - d * o * 4.0).b);
+      float g = dot(c, vec3(0.299, 0.587, 0.114));
+      vec3 tint = vec3(g * 0.75, g * 0.95, g * 1.25);
+      c = mix(c, tint, 0.8 * uAmt);
+      c += 0.04 * uAmt * sin(vUv.y * 900.0 + uTime * 30.0);
+      c *= 1.0 - uAmt * 0.6 * dot(d, d) * 2.5;
+      gl_FragColor = vec4(c, 1.0);
+    }`,
+});
+composer.addPass(rewindPass);
+composer.addPass(new OutputPass());
+
+// ---------- GPU 粒子 ----------
+class GPUParticles {
+  constructor(count, { color0, color1, color2, gravity, size, blending = THREE.AdditiveBlending, swirl = false }) {
+    this.count = count; this.i = 0;
+    const g = new THREE.BufferGeometry();
+    this.aStart = new Float32Array(count * 3); this.aVel = new Float32Array(count * 3);
+    this.aBirth = new Float32Array(count).fill(-1e4); this.aLife = new Float32Array(count).fill(1); this.aSeed = new Float32Array(count);
+    g.setAttribute('position', new THREE.BufferAttribute(this.aStart, 3));
+    g.setAttribute('aVel', new THREE.BufferAttribute(this.aVel, 3));
+    g.setAttribute('aBirth', new THREE.BufferAttribute(this.aBirth, 1));
+    g.setAttribute('aLife', new THREE.BufferAttribute(this.aLife, 1));
+    g.setAttribute('aSeed', new THREE.BufferAttribute(this.aSeed, 1));
+    g.boundingSphere = new THREE.Sphere(new THREE.Vector3(), 1e4);
+    this.mat = new THREE.ShaderMaterial({
+      transparent: true, depthWrite: false, blending,
+      uniforms: { uTime: { value: 0 }, uGravity: { value: gravity }, uSize: { value: size }, uScale: { value: window.innerHeight / 2 },
+        uC0: { value: new THREE.Color(color0) }, uC1: { value: new THREE.Color(color1) }, uC2: { value: new THREE.Color(color2) },
+        uCenter: { value: new THREE.Vector3() } },
+      vertexShader: `uniform float uTime, uSize, uScale; uniform vec3 uGravity, uC0, uC1, uC2, uCenter;
+        attribute vec3 aVel; attribute float aBirth, aLife, aSeed; varying vec3 vCol; varying float vA;
+        void main(){
+          float age = uTime - aBirth; float t = age / aLife;
+          if (t < 0.0 || t > 1.0) { gl_Position = vec4(2.0, 2.0, 2.0, 1.0); gl_PointSize = 0.0; return; }
+          vec3 p;
+          ${swirl ? `
+          vec3 rel = position - uCenter; float r0 = length(rel.xz) + 0.001; float a0 = atan(rel.z, rel.x);
+          float r = r0 * pow(1.0 - t, 1.6);
+          float a = a0 + aVel.x * age * (1.0 + 4.0 * t);
+          p = uCenter + vec3(cos(a) * r, rel.y * (1.0 - t) * (1.0 - t), sin(a) * r);
+          ` : `
+          p = position + aVel * age + 0.5 * uGravity * age * age;
+          p += vec3(sin(aSeed * 40.0 + age * 6.0), 0.0, cos(aSeed * 31.0 + age * 5.0)) * 0.25 * t;
+          `}
+          vec4 mv = modelViewMatrix * vec4(p, 1.0);
+          gl_Position = projectionMatrix * mv;
+          float grow = ${swirl ? '1.0' : 'mix(0.5, 2.0, t)'};
+          gl_PointSize = uSize * grow * (0.6 + aSeed) * uScale / -mv.z;
+          vCol = t < 0.3 ? mix(uC0, uC1, t / 0.3) : mix(uC1, uC2, (t - 0.3) / 0.7);
+          vA = (1.0 - t) * smoothstep(0.0, 0.05, t);
+        }`,
+      fragmentShader: `varying vec3 vCol; varying float vA;
+        void main(){ float d = length(gl_PointCoord - 0.5); if (d > 0.5) discard; float a = pow(1.0 - d * 2.0, 1.6) * vA; gl_FragColor = vec4(vCol * a, a); }`,
+    });
+    this.points = new THREE.Points(g, this.mat);
+    this.points.frustumCulled = false;
+    scene.add(this.points);
+  }
+  emit(pos, vel, life, time) {
+    const i = this.i; this.i = (this.i + 1) % this.count;
+    this.aStart.set([pos.x, pos.y, pos.z], i * 3); this.aVel.set([vel.x, vel.y, vel.z], i * 3);
+    this.aBirth[i] = time; this.aLife[i] = life; this.aSeed[i] = Math.random();
+    this.dirty = true;
+  }
+  update(time) {
+    this.mat.uniforms.uTime.value = time;
+    if (this.dirty) { for (const k of ['position', 'aVel', 'aBirth', 'aLife', 'aSeed']) this.points.geometry.attributes[k].needsUpdate = true; this.dirty = false; }
+  }
+  clear() { this.aBirth.fill(-1e4); this.dirty = true; }
+}
+
+const fireFx = new GPUParticles(7000, { color0: 0xfff2c0, color1: 0xff8a20, color2: 0x501008, gravity: new THREE.Vector3(0, 2.2, 0), size: 0.55 });
+const sparkFx = new GPUParticles(3000, { color0: 0xe8f6ff, color1: 0x7cc8ff, color2: 0x203060, gravity: new THREE.Vector3(0, -6, 0), size: 0.12 });
+const emberFx = new GPUParticles(2000, { color0: 0xffd080, color1: 0xff6020, color2: 0x200000, gravity: new THREE.Vector3(0, 0.8, 0), size: 0.1 });
+const vortexFx = new GPUParticles(4000, { color0: 0xffffff, color1: 0xffb070, color2: 0x8040ff, gravity: new THREE.Vector3(), size: 0.09, swirl: true });
+
+// ---------- 黑洞本体 ----------
+const hole = { on: false, hand: false, keyUntil: 0, s: 0, pos: new THREE.Vector3(-3, 5, 2) };
+const holeGroup = new THREE.Group();
+const holeCore = new THREE.Mesh(new THREE.SphereGeometry(0.55, 32, 16), new THREE.MeshBasicMaterial({ color: 0x000000 }));
+const diskMat = new THREE.ShaderMaterial({
+  transparent: true, depthWrite: false, side: THREE.DoubleSide, blending: THREE.AdditiveBlending,
+  uniforms: { uTime: { value: 0 }, uS: { value: 0 } },
+  vertexShader: 'varying vec2 vUv; void main(){ vUv = uv; gl_Position = projectionMatrix * modelViewMatrix * vec4(position,1.0); }',
+  fragmentShader: `uniform float uTime, uS; varying vec2 vUv;
+    void main(){
+      vec2 p = vUv - 0.5; float r = length(p) * 2.0; float a = atan(p.y, p.x);
+      float band = smoothstep(0.32, 0.42, r) * (1.0 - smoothstep(0.75, 1.0, r));
+      float swirl = 0.55 + 0.45 * sin(a * 6.0 + uTime * 5.0 - r * 18.0) * sin(a * 3.0 - uTime * 3.0 + r * 9.0);
+      vec3 col = mix(vec3(1.0, 0.92, 0.75), vec3(0.6, 0.25, 1.0), smoothstep(0.4, 0.95, r));
+      gl_FragColor = vec4(col * band * swirl * 2.2 * uS, 1.0);
+    }`,
+});
+const disk = new THREE.Mesh(new THREE.PlaneGeometry(4.2, 4.2), diskMat);
+disk.rotation.x = -Math.PI / 2 + 0.35;
+holeGroup.add(holeCore, disk);
+holeGroup.visible = false;
+scene.add(holeGroup);
+
+// ---------- 素材加载 ----------
+const loader = new GLTFLoader();
+const cache = {};
+async function model(path) {
+  if (!cache[path]) cache[path] = loader.loadAsync('assets/' + path + '.glb').then(g => g.scene);
+  const src = await cache[path];
+  const m = src.clone(true);
+  m.traverse(o => { if (o.isMesh) { o.castShadow = true; o.receiveShadow = true; } });
+  return m;
+}
+
+// 窗户发光：Kenney 贴图里偏蓝的亮色块就是玻璃，夜里点亮成暖色
+const winUniform = { value: 1.0 };
+const timeUniform = { value: 0 };
+function litWindows(root, strength = 1, extra) {
+  root.traverse(o => {
+    if (!o.isMesh) return;
+    o.material = o.material.clone();
+    const m = o.material;
+    m.onBeforeCompile = sh => {
+      sh.uniforms.uWin = winUniform; sh.uniforms.uWinK = { value: strength * rand(0.4, 1.0) };
+      sh.uniforms.uTime = timeUniform;
+      if (extra) Object.assign(sh.uniforms, extra.uniforms);
+      sh.fragmentShader = sh.fragmentShader
+        .replace('#include <common>', `#include <common>\nuniform float uWin, uWinK, uTime;\n${extra ? extra.decl : ''}`)
+        .replace('#include <emissivemap_fragment>', `#include <emissivemap_fragment>
+          { vec3 c = diffuseColor.rgb; float win = smoothstep(0.04, 0.16, c.b - c.r) * smoothstep(0.25, 0.5, c.b);
+            totalEmissiveRadiance += vec3(1.0, 0.72, 0.38) * win * uWin * uWinK * 0.55 * (0.35 + 0.65 * step(0.45, fract(sin(dot(floor(vViewPosition.xy * 1.7), vec2(12.9898, 78.233))) * 43758.5453))); }
+          ${extra ? extra.frag : ''}`);
+      if (extra && extra.end) sh.fragmentShader = sh.fragmentShader.replace('#include <dithering_fragment>', '#include <dithering_fragment>\n' + extra.end);
+    };
+    m.customProgramCacheKey = () => 'win' + (extra ? extra.key : '');
+  });
+}
+
+// 主角大楼：烧灼 + 切口发光
+const burnUniform = { value: 0 };
+const heroExtra = {
+  key: 'hero', uniforms: { uBurn: burnUniform },
+  decl: 'uniform float uBurn;',
+  frag: `{ float n = fract(sin(dot(floor(vViewPosition.xy * 3.0), vec2(12.9898, 78.233))) * 43758.5453);
+      diffuseColor.rgb *= 1.0 - 0.88 * uBurn;
+      totalEmissiveRadiance *= 1.0 - uBurn * 0.9;
+      totalEmissiveRadiance += vec3(1.0, 0.35, 0.05) * uBurn * step(0.82, n) * (0.6 + 0.4 * sin(uTime * 7.0 + n * 30.0)) * 2.0; }`,
+  end: 'if (!gl_FrontFacing) gl_FragColor = vec4(1.4, 0.55, 0.18, 1.0);',
+};
+
+const hero = { whole: null, lowerMesh: null, upperPivot: null, height: 0, cut: false, plane: null, localPlane: null,
+  v: new THREE.Vector3(), w: new THREE.Vector3(), t: 0, slide: new THREE.Vector3(), samples: [], captured: false };
+const props = []; // 可被黑洞吸走的物体
+let ready = false;
+
+async function buildCity() {
+  const hdr = await new RGBELoader().loadAsync('assets/hdri/sky_1k.hdr');
+  hdr.mapping = THREE.EquirectangularReflectionMapping;
+  scene.background = hdr; scene.environment = hdr;
+  scene.backgroundIntensity = 0.2; scene.environmentIntensity = 0.3; scene.backgroundBlurriness = 0.02;
+
+  const ground = new THREE.Mesh(new THREE.PlaneGeometry(400, 400), new THREE.MeshStandardMaterial({ color: 0x2a2630, roughness: 0.9 }));
+  ground.rotation.x = -Math.PI / 2; ground.position.y = -0.01; ground.receiveShadow = true;
+  scene.add(ground);
+
+  const isRoad = k => ((k % 4) + 4) % 4 === 2;
+  const tasks = [];
+  const place = (path, x, z, ry = 0, s = TILE, y = 0) => tasks.push(model(path).then(m => { m.position.set(x, y, z); m.rotation.y = ry; m.scale.setScalar(s); scene.add(m); return m; }));
+  const N = 5;
+  for (let i = -N; i <= N; i++) for (let j = -N; j <= N; j++) {
+    const x = i * TILE, z = j * TILE;
+    const ri = isRoad(i), rj = isRoad(j);
+    if (ri && rj) place('roads/road-crossroad-line', x, z);
+    else if (ri) place('roads/road-straight', x, z, 0);
+    else if (rj) place('roads/road-straight', x, z, Math.PI / 2);
+    else {
+      place('roads/tile-low', x, z);
+      if (Math.abs(i) <= 1 && Math.abs(j) <= 1) {
+        if (i || j) { if (Math.random() < 0.6) tasks.push(model(pick(['suburban/tree-large', 'suburban/tree-small'])).then(m => { m.position.set(x + rand(-0.3, 0.3), 0, z + rand(-0.3, 0.3)); m.scale.setScalar(TILE); scene.add(m); props.push({ obj: m }); return m; })); }
+        continue;
+      }
+      // 面朝最近的路
+      const ry = isRoad(i + 1) ? Math.PI / 2 : isRoad(i - 1) ? -Math.PI / 2 : isRoad(j + 1) ? 0 : Math.PI;
+      const far = Math.max(Math.abs(i), Math.abs(j));
+      const path = far >= 5 ? 'commercial/building-' + pick('fgab') : far >= 4 ? 'commercial/building-' + pick('abdh') : 'commercial/building-' + pick('ce');
+      tasks.push(model(path).then(m => { m.position.set(x, 0, z); m.rotation.y = ry; m.scale.setScalar(TILE * 0.98); litWindows(m, 1); scene.add(m); return m; }));
+    }
+  }
+  // 远景天际线
+  for (let k = 0; k < 70; k++) {
+    const a = rand(0, Math.PI * 2), r = rand(30, 58);
+    tasks.push(model('commercial/low-detail-building-' + pick('abcd')).then(m => {
+      m.position.set(Math.cos(a) * r, 0, Math.sin(a) * r); m.scale.set(TILE * 2.6, TILE * rand(2, 4.5), TILE * 2.6); m.rotation.y = rand(0, 6);
+      m.traverse(o => { if (o.isMesh) o.castShadow = false; }); litWindows(m, 0.7); scene.add(m); return m;
+    }));
+  }
+  for (let k = 0; k < 26; k++) {
+    const a = rand(0, Math.PI * 2), r = rand(31, 40);
+    tasks.push(model('commercial/building-skyscraper-' + pick('abcde')).then(m => {
+      m.position.set(Math.cos(a) * r, 0, Math.sin(a) * r); m.scale.setScalar(TILE * rand(1.6, 2.4)); m.rotation.y = rand(0, 6);
+      litWindows(m, 1); scene.add(m); return m;
+    }));
+  }
+  // 路灯
+  for (const k of [-6, -2, 2, 6]) for (let t = -N; t <= N; t += 2) {
+    if (isRoad(t)) continue;
+    for (const side of [-1, 1]) {
+      const along = k * TILE + side * 0.62 * TILE, pos = t * TILE;
+      for (const [x, z, ry] of [[along, pos, side > 0 ? -Math.PI / 2 : Math.PI / 2], [pos, along, side > 0 ? Math.PI : 0]]) {
+        if (Math.random() < 0.5) continue;
+        tasks.push(model('roads/light-curved').then(m => {
+          m.position.set(x, 0, z); m.rotation.y = ry; m.scale.setScalar(TILE * 1.5);
+          const bulb = new THREE.Mesh(new THREE.SphereGeometry(0.035, 8, 6), new THREE.MeshBasicMaterial({ color: new THREE.Color(3, 2.2, 1.2) }));
+          bulb.position.set(0, 0.64, -0.18); m.add(bulb);
+          scene.add(m); props.push({ obj: m }); return m;
+        }));
+      }
+    }
+  }
+  // 车流
+  const cars = ['sedan', 'taxi', 'police', 'suv', 'van', 'truck', 'hatchback-sports', 'ambulance'];
+  for (const lane of [-2, 2]) for (let c = 0; c < 4; c++) for (const axis of ['x', 'z']) {
+    const dir = c % 2 ? 1 : -1;
+    tasks.push(model('cars/' + pick(cars)).then(m => {
+      m.scale.setScalar(TILE * 0.17); scene.add(m);
+      props.push({ obj: m, drive: { axis, lane: lane * TILE + dir * 0.2 * TILE, dir, s: rand(-11, 11), speed: rand(1.2, 2.2) } });
+      return m;
+    }));
+  }
+
+  // 主角大楼
+  const heroSrc = await model('commercial/building-skyscraper-d');
+  heroSrc.scale.setScalar(TILE * 1.25);
+  litWindows(heroSrc, 1.2, heroExtra);
+  heroSrc.traverse(o => { if (o.isMesh) o.material.side = THREE.DoubleSide; });
+  hero.whole = heroSrc;
+  scene.add(heroSrc);
+  const box = new THREE.Box3().setFromObject(heroSrc);
+  hero.height = box.max.y; hero.half = Math.max(box.max.x, box.max.z);
+  place('roads/tile-low', 0, 0);
+
+  await Promise.all(tasks);
+  scene.traverse(o => { if (o.isMesh && o.material && o.material.map) o.material.map.anisotropy = 4; });
+  for (const p of props) p.home = { pos: p.obj.position.clone(), quat: p.obj.quaternion.clone(), scale: p.obj.scale.clone() };
+  ready = true;
+  history.length = 0;
+}
+
+// ---------- 切楼 ----------
+const raycaster = new THREE.Raycaster();
+function screenRay(x, y) {
+  raycaster.setFromCamera(new THREE.Vector2((x / window.innerWidth) * 2 - 1, -(y / window.innerHeight) * 2 + 1), camera);
+  return raycaster.ray;
+}
+function heroFacingPlane() {
+  const n = new THREE.Vector3().subVectors(camera.position, LOOK); n.y = 0; n.normalize();
+  return new THREE.Plane().setFromNormalAndCoplanarPoint(n, new THREE.Vector3(0, 0, 0));
+}
+
+function cloneWithClip(plane) {
+  const m = hero.whole.clone(true);
+  m.traverse(o => { if (o.isMesh) { o.material = o.material.clone(); o.material.onBeforeCompile = hero.whole.children.length ? findMat(hero.whole).onBeforeCompile : o.material.onBeforeCompile; o.material.customProgramCacheKey = () => 'winhero'; o.material.clippingPlanes = [plane]; o.material.clipShadows = true; } });
+  return m;
+}
+function findMat(root) { let mat = null; root.traverse(o => { if (o.isMesh && !mat) mat = o.material; }); return mat; }
+
+function doCut(p1s, p2s) {
+  if (!ready || rewinding) return;
+  const fp = heroFacingPlane();
+  const P1 = new THREE.Vector3(), P2 = new THREE.Vector3();
+  if (!screenRay(p1s.x, p1s.y).intersectPlane(fp, P1) || !screenRay(p2s.x, p2s.y).intersectPlane(fp, P2)) return;
+  const viewDir = new THREE.Vector3(); camera.getWorldDirection(viewDir);
+  const n = new THREE.Vector3().subVectors(P2, P1).cross(viewDir).normalize();
+  if (n.y < 0) n.negate();
+  if (n.y < 0.35) { n.y = 0.35; n.normalize(); } // 太陡的切口改缓一点，保证能滑落
+  const mid = P1.clone().add(P2).multiplyScalar(0.5);
+  const yAt = new THREE.Plane().setFromNormalAndCoplanarPoint(n, mid);
+  // 让切口落在大楼中段
+  const yc = -(yAt.constant) / n.y; const yClamped = THREE.MathUtils.clamp(yc, hero.height * 0.3, hero.height * 0.75);
+  const cutPoint = new THREE.Vector3(0, yClamped, 0);
+  slashFx(P1, P2, cutPoint, n);
+  if (hero.cut) return;
+  const upperPlane = new THREE.Plane().setFromNormalAndCoplanarPoint(n, cutPoint);
+  const lowerPlane = upperPlane.clone().negate();
+  hero.localPlane = upperPlane.clone();
+  hero.lowerMesh = cloneWithClip(lowerPlane);
+  const upper = cloneWithClip(upperPlane.clone());
+  hero.upperMaterialsPlane = [];
+  upper.traverse(o => { if (o.isMesh) hero.upperMaterialsPlane.push(o.material.clippingPlanes[0]); });
+  // 上半截绕自身中心转动
+  const center = new THREE.Vector3(0, (yClamped + hero.height) / 2, 0);
+  const pivot = new THREE.Group(); pivot.position.copy(center);
+  upper.position.sub(center);
+  pivot.add(upper);
+  hero.upperPivot = pivot;
+  pivot.updateMatrixWorld(true);
+  hero.localPlane = upperPlane.clone().applyMatrix4(pivot.matrixWorld.clone().invert());
+  scene.add(hero.lowerMesh, pivot);
+  hero.whole.visible = false;
+  hero.cut = true; hero.t = 0; hero.captured = false;
+  const g = new THREE.Vector3(0, -1, 0);
+  hero.slide.copy(g).addScaledVector(n, -g.dot(n)).normalize();
+  hero.v.set(0, 0, 0);
+  hero.w.copy(new THREE.Vector3().crossVectors(new THREE.Vector3(0, 1, 0), hero.slide).normalize().multiplyScalar(0.9));
+  // 上半截碰地检测点：楼顶四角 + 切面四角（局部坐标，相对 pivot）
+  const h = hero.half;
+  hero.samples = [];
+  for (const [x, z] of [[-h, -h], [h, -h], [h, h], [-h, h]]) {
+    hero.samples.push(new THREE.Vector3(x, hero.height, z).sub(center));
+    const y = (upperPlane.constant + n.x * x + n.z * z) / -n.y;
+    hero.samples.push(new THREE.Vector3(x, y, z).sub(center));
+  }
+}
+
+function uncut() {
+  if (!hero.cut) return;
+  scene.remove(hero.lowerMesh, hero.upperPivot);
+  hero.whole.visible = true; hero.cut = false;
+}
+
+function slashFx(P1, P2, cutPoint, n) {
+  shake = 0.35; lastCut = performance.now();
+  const dir = new THREE.Vector3().subVectors(P2, P1);
+  for (let i = 0; i < 400; i++) {
+    const p = P1.clone().addScaledVector(dir, rand(-0.2, 1.2));
+    p.y = cutPoint.y + (p.x * n.x + p.z * n.z) / -n.y * 0 + rand(-0.1, 0.1);
+    p.x = THREE.MathUtils.clamp(p.x, -hero.half * 1.4, hero.half * 1.4); p.z = THREE.MathUtils.clamp(p.z, -hero.half * 1.4, hero.half * 1.4);
+    sparkFx.emit(p, new THREE.Vector3(rand(-4, 4), rand(-1, 5), rand(-4, 4)), rand(0.5, 1.4), clock);
+  }
+  slashLine.visible = true; slashT = 0;
+  slashLine.position.copy(P1.clone().add(P2).multiplyScalar(0.5));
+  slashLine.position.y = cutPoint.y;
+  slashLine.lookAt(slashLine.position.clone().add(dir));
+  slashLine.scale.set(1, 1, dir.length() * 1.6 + 6);
+}
+const slashLine = new THREE.Mesh(new THREE.BoxGeometry(0.06, 0.06, 1), new THREE.MeshBasicMaterial({ color: new THREE.Color(4, 6, 9), transparent: true }));
+slashLine.visible = false; scene.add(slashLine);
+let slashT = 0;
+
+// ---------- 状态 ----------
+let rewindRate = 40, rewindAcc = 0, lastSnap = 0, clock = 0, shake = 0, lastCut = -1e9, rewinding = false, rewindT = 0;
+const fire = { hand: false, keyUntil: 0, src: new THREE.Vector3(), on: false };
+let fireScreen = { x: 0, y: 0 };
+const history = [];
+let landmarks = null, handPointer = null, trail = null, gestureText = '等待中';
 
 const game = {
-  W: 0, H: 0, groundY: 0,
-  bg: null, tex: null,
-  pieces: [], particles: [], slashes: [], history: [],
-  fireOn: false, handFire: false, fireX: 0, fireY: 0, keyFireUntil: 0,
-  hole: { on: false, hand: false, x: 0, y: 0, s: 0, keyUntil: 0 },
-  rewinding: false, rewindT: 0, lastCut: -1e9,
-  shake: 0, pointer: null, trail: null, mouse: null,
-  gestureText: '等待中', spellText: '无',
-
-  setGestureText(t) { this.gestureText = t; },
-  setHandPointer(p) { this.pointer = p; },
-  setTrail(t) { this.trail = t; },
-  setFire(on, x, y) { this.handFire = on; if (on) { this.fireX = x; this.fireY = y; } },
-  setBlackHole(on, x, y) { this.hole.hand = on; if (on) { this.hole.x = x; this.hole.y = y; } },
+  get W() { return window.innerWidth; }, get H() { return window.innerHeight; },
+  get fireOn() { return fire.on; },
+  setGestureText(t) { gestureText = t; },
+  setHandPointer(p) { handPointer = p; },
+  setTrail(t) { trail = t; },
+  setLandmarks(lm) { landmarks = lm; },
+  setFire(on, x, y) { fire.hand = on; if (on) fireScreen = { x, y }; },
+  setBlackHole(on, x, y) { hole.hand = on; if (on) holeScreen = { x, y }; },
+  cut: (a, b) => doCut(a, b),
+  rewind() { if (!rewinding && history.length > 2) { rewindRate = Math.max(40, history.length / 2.2); rewinding = true; rewindT = 0; fire.keyUntil = 0; hole.keyUntil = 0; } },
 };
+let holeScreen = { x: window.innerWidth * 0.3, y: window.innerHeight * 0.35 };
 
-// ---------- 场景构建 ----------
-function buildBackground() {
-  const { W, H, groundY } = game;
-  const c = document.createElement('canvas'); c.width = W; c.height = H;
-  const g = c.getContext('2d');
-  const sky = g.createLinearGradient(0, 0, 0, H);
-  sky.addColorStop(0, '#060818'); sky.addColorStop(0.55, '#141a44'); sky.addColorStop(1, '#2b1f4a');
-  g.fillStyle = sky; g.fillRect(0, 0, W, H);
-  for (let i = 0; i < 260; i++) {
-    g.fillStyle = `rgba(255,255,255,${rand(0.2, 0.9)})`;
-    g.fillRect(rand(0, W), rand(0, groundY * 0.8), rand(0.6, 1.8), rand(0.6, 1.8));
-  }
-  const moon = g.createRadialGradient(W * 0.8, H * 0.18, 10, W * 0.8, H * 0.18, 120);
-  moon.addColorStop(0, 'rgba(255,240,210,1)'); moon.addColorStop(0.3, 'rgba(255,230,190,0.9)'); moon.addColorStop(0.32, 'rgba(255,220,180,0.25)'); moon.addColorStop(1, 'rgba(255,220,180,0)');
-  g.fillStyle = moon; g.beginPath(); g.arc(W * 0.8, H * 0.18, 120, 0, Math.PI * 2); g.fill();
-  // 远景天际线
-  for (const [shade, hMax, alpha] of [['#1b1e3e', 0.42, 1], ['#11132b', 0.3, 1]]) {
-    let x = 0;
-    while (x < W) {
-      const w = rand(40, 110), h = rand(0.08, hMax) * H;
-      g.fillStyle = shade; g.fillRect(x, groundY - h, w, h);
-      g.globalAlpha = alpha;
-      for (let wy = groundY - h + 10; wy < groundY - 8; wy += 14)
-        for (let wx = x + 6; wx < x + w - 6; wx += 12)
-          if (Math.random() < 0.12) { g.fillStyle = 'rgba(255,210,120,0.55)'; g.fillRect(wx, wy, 4, 6); }
-      g.globalAlpha = 1;
-      x += w + rand(2, 12);
-    }
-  }
-  const ground = g.createLinearGradient(0, groundY, 0, H);
-  ground.addColorStop(0, '#1a1530'); ground.addColorStop(1, '#07060f');
-  g.fillStyle = ground; g.fillRect(0, groundY, W, H - groundY);
-  g.strokeStyle = 'rgba(150,130,255,0.35)'; g.lineWidth = 2;
-  g.beginPath(); g.moveTo(0, groundY); g.lineTo(W, groundY); g.stroke();
-  return c;
+function holeWorldFromScreen(s) {
+  const ray = screenRay(s.x, s.y);
+  const n = new THREE.Vector3().subVectors(camera.position, LOOK); n.y = 0; n.normalize();
+  const plane = new THREE.Plane().setFromNormalAndCoplanarPoint(n, n.clone().multiplyScalar(2.5));
+  const p = new THREE.Vector3();
+  if (!ray.intersectPlane(plane, p)) p.copy(ray.at(8, new THREE.Vector3()));
+  p.y = THREE.MathUtils.clamp(p.y, 2.2, 10);
+  return p;
 }
 
-function buildTower() {
-  const { W, H, groundY } = game;
-  const c = document.createElement('canvas'); c.width = W; c.height = H;
-  const g = c.getContext('2d');
-  const bw = Math.min(260, W * 0.2), bh = Math.min(H * 0.66, groundY - 60);
-  const x0 = W * 0.55 - bw / 2, y0 = groundY - bh;
-  const body = g.createLinearGradient(x0, 0, x0 + bw, 0);
-  body.addColorStop(0, '#3a4a8a'); body.addColorStop(0.5, '#5767ad'); body.addColorStop(1, '#2a3366');
-  g.fillStyle = body; g.fillRect(x0, y0, bw, bh);
-  // 塔顶
-  g.fillStyle = '#2f3b78'; g.fillRect(x0 + bw * 0.2, y0 - 30, bw * 0.6, 30);
-  g.fillStyle = '#ff5a6a'; g.fillRect(x0 + bw / 2 - 2, y0 - 80, 4, 50);
-  g.beginPath(); g.arc(x0 + bw / 2, y0 - 82, 5, 0, Math.PI * 2); g.fill();
-  // 窗户
-  for (let wy = y0 + 16; wy < groundY - 30; wy += 22)
-    for (let wx = x0 + 14; wx < x0 + bw - 22; wx += 24) {
-      const lit = Math.random() < 0.55;
-      g.fillStyle = lit ? `rgba(255,${Math.floor(rand(190, 230))},${Math.floor(rand(110, 160))},0.95)` : 'rgba(20,26,60,0.9)';
-      g.fillRect(wx, wy, 12, 12);
-    }
-  g.fillStyle = 'rgba(255,255,255,0.08)'; g.fillRect(x0, y0, 6, bh);
-  g.fillStyle = '#ffd27a'; g.fillRect(x0 + bw / 2 - 18, groundY - 34, 36, 34);
-  game.tex = c;
-  const poly = [{ x: x0, y: y0 - 90 }, { x: x0 + bw, y: y0 - 90 }, { x: x0 + bw, y: groundY }, { x: x0, y: groundY }];
-  game.pieces = [makePiece(poly, 0, 0, 0)];
-  game.particles = []; game.slashes = []; game.history = [];
-}
-
-function centroid(poly) {
-  let a = 0, cx = 0, cy = 0;
-  for (let i = 0; i < poly.length; i++) {
-    const p = poly[i], q = poly[(i + 1) % poly.length], f = p.x * q.y - q.x * p.y;
-    a += f; cx += (p.x + q.x) * f; cy += (p.y + q.y) * f;
-  }
-  a *= 0.5;
-  if (Math.abs(a) < 1e-6) return { x: poly[0].x, y: poly[0].y, area: 0 };
-  return { x: cx / (6 * a), y: cy / (6 * a), area: Math.abs(a) };
-}
-
-function makePiece(poly, dx, dy, a) {
-  const c = centroid(poly);
-  return { poly, cx: c.x, cy: c.y, area: c.area, dx, dy, a, vx: 0, vy: 0, va: 0, free: false, burn: 0 };
-}
-
-// 纹理坐标 -> 世界坐标
-function toWorld(p, q) { const r = rot(q.x - p.cx, q.y - p.cy, p.a); return { x: r.x + p.cx + p.dx, y: r.y + p.cy + p.dy }; }
-function toTex(p, w) { const r = rot(w.x - p.cx - p.dx, w.y - p.cy - p.dy, -p.a); return { x: r.x + p.cx, y: r.y + p.cy }; }
-
-function clipHalf(poly, a, b, sign) {
-  const side = q => sign * ((b.x - a.x) * (q.y - a.y) - (b.y - a.y) * (q.x - a.x));
-  const out = [];
-  for (let i = 0; i < poly.length; i++) {
-    const p = poly[i], q = poly[(i + 1) % poly.length], sp = side(p), sq = side(q);
-    if (sp >= 0) out.push(p);
-    if ((sp >= 0) !== (sq >= 0)) { const t = sp / (sp - sq); out.push({ x: p.x + (q.x - p.x) * t, y: p.y + (q.y - p.y) * t }); }
-  }
-  return out;
-}
-
-// ---------- 法术 ----------
-game.cut = function (p1, p2) {
-  if (this.rewinding) return;
-  const dir = { x: p2.x - p1.x, y: p2.y - p1.y }, len = Math.hypot(dir.x, dir.y) || 1;
-  const u = { x: dir.x / len, y: dir.y / len };
-  const A = { x: p1.x - u.x * 4000, y: p1.y - u.y * 4000 }, B = { x: p1.x + u.x * 4000, y: p1.y + u.y * 4000 };
-  const next = [];
-  let hit = false;
-  for (const p of this.pieces) {
-    const ta = toTex(p, A), tb = toTex(p, B);
-    const L = clipHalf(p.poly, ta, tb, 1), R = clipHalf(p.poly, ta, tb, -1);
-    const cl = L.length > 2 ? centroid(L) : { area: 0 }, cr = R.length > 2 ? centroid(R) : { area: 0 };
-    if (cl.area < 80 || cr.area < 80) { next.push(p); continue; }
-    hit = true;
-    for (const [poly, c] of [[L, cl], [R, cr]]) {
-      const off = rot(c.x - p.cx, c.y - p.cy, p.a);
-      const child = makePiece(poly, off.x + p.cx - c.x + p.dx, off.y + p.cy - c.y + p.dy, p.a);
-      child.burn = p.burn; child.free = true;
-      child.vx = p.vx; child.vy = p.vy; child.va = p.va;
-      const wc = toWorld(child, { x: child.cx, y: child.cy });
-      // 切口上方那块顺着切口滑出去
-      const lineY = Math.abs(u.x) > 0.05 ? p1.y + (wc.x - p1.x) * u.y / u.x : -1e9;
-      const above = wc.y < lineY;
-      const n = { x: -u.y, y: u.x };
-      const sideSign = Math.sign(n.x * (wc.x - p1.x) + n.y * (wc.y - p1.y)) || 1;
-      child.vx += n.x * sideSign * 1.5; child.vy += n.y * sideSign * 1.5;
-      if (above) { const sl = u.y > 0 ? 1 : -1; child.vx += u.x * sl * 3.5; child.vy += -2; child.va += rand(-0.012, 0.012) + u.x * sl * 0.008; }
-      next.push(child);
-    }
-  }
-  this.pieces = next;
-  this.slashes.push({ a: A, b: B, p1, p2, t: 0 });
-  this.lastCut = performance.now();
-  if (hit) {
-    this.shake = 18;
-    for (let i = 0; i < 120; i++) {
-      const t = rand(-0.3, 1.3);
-      this.particles.push({ x: p1.x + dir.x * t, y: p1.y + dir.y * t, vx: rand(-4, 4) + u.x * rand(2, 8), vy: rand(-6, 2), life: rand(30, 70), max: 70, kind: 'spark', size: rand(1, 3) });
-    }
-  }
-};
-
-game.rewind = function () {
-  if (this.rewinding || this.history.length < 2) return;
-  this.rewinding = true; this.rewindT = 0;
-  this.handFire = false; this.keyFireUntil = 0; this.hole.hand = false; this.hole.keyUntil = 0;
-};
-
+// 历史：记录所有动态物体的变换，用于时间倒流
 function snapshot() {
-  return game.pieces.map(p => ({ ...p }));
+  const s = { burn: burnUniform.value, cut: hero.cut, props: props.map(p => [p.obj.position.clone(), p.obj.quaternion.clone(), p.obj.scale.x, p.drive ? p.drive.s : 0, !!p.captured, p.obj.visible]) };
+  if (hero.cut) s.hero = { pos: hero.upperPivot.position.clone(), quat: hero.upperPivot.quaternion.clone(), v: hero.v.clone(), w: hero.w.clone(), t: hero.t, captured: hero.captured, scale: hero.upperPivot.scale.x };
+  return s;
+}
+function restore(s) {
+  burnUniform.value = s.burn;
+  if (!s.cut) uncut();
+  else if (hero.cut && s.hero) { hero.upperPivot.position.copy(s.hero.pos); hero.upperPivot.quaternion.copy(s.hero.quat); hero.upperPivot.scale.setScalar(s.hero.scale); hero.v.copy(s.hero.v); hero.w.copy(s.hero.w); hero.t = s.hero.t; hero.captured = s.hero.captured; }
+  s.props.forEach((d, i) => { const p = props[i]; if (!p) return; p.obj.position.copy(d[0]); p.obj.quaternion.copy(d[1]); p.obj.scale.setScalar(d[2]); if (p.drive) p.drive.s = d[3]; p.captured = d[4]; p.obj.visible = d[5]; });
 }
 
 // ---------- 主循环 ----------
-let last = performance.now();
-function frame(now) {
-  const dt = Math.min(2, (now - last) / 16.67); last = now;
-  update(dt, now);
-  draw(now);
-  requestAnimationFrame(frame);
+const fx = $('fx2d'), fctx = fx.getContext('2d');
+let last = performance.now(), camAngle = 0.6;
+let fpsAcc = 0, fpsN = 0, fpsShown = 0, quality = 2, lowStreak = 0;
+const QUALITY = ['低', '中', '高'];
+function applyQuality() {
+  const pr = [0.6, 0.85, Math.min(window.devicePixelRatio, 1.5)][quality];
+  renderer.setPixelRatio(pr); composer.setPixelRatio(pr);
+  renderer.shadowMap.enabled = quality > 0;
+  bloom.resolution.set(window.innerWidth * (quality === 2 ? 1 : 0.5), window.innerHeight * (quality === 2 ? 1 : 0.5));
+  scene.traverse(o => { if (o.material) o.material.needsUpdate = true; });
+}
+
+function tick(now) {
+  requestAnimationFrame(tick);
+  const dt = Math.min(0.05, (now - last) / 1000); last = now;
+  clock += dt; timeUniform.value = clock;
+  // 帧率与自动降级
+  fpsAcc += dt; fpsN++;
+  if (fpsAcc > 1) {
+    fpsShown = Math.round(fpsN / fpsAcc); fpsAcc = 0; fpsN = 0;
+    if (ready && fpsShown < 40 && quality > 0 && !window.__noAutoDegrade) { if (++lowStreak >= 2) { quality--; lowStreak = 0; applyQuality(); } } else lowStreak = 0;
+    $('hud-perf').textContent = ready ? `帧率 ${fpsShown} · 画质 ${QUALITY[quality]}` : '加载场景中…';
+    window.__fps = fpsShown; window.__quality = QUALITY[quality];
+  }
+
+  // 镜头缓慢环绕
+  camAngle += dt * 0.06;
+  const camR = 25;
+  camera.position.set(Math.cos(camAngle) * camR, 8 + Math.sin(clock * 0.2) * 0.4, Math.sin(camAngle) * camR);
+  camera.lookAt(LOOK);
+  if (shake > 0.002) { camera.position.x += rand(-shake, shake); camera.position.y += rand(-shake, shake); shake *= 0.9; }
+
+  if (ready) update(dt, now);
+  fireFx.update(clock); sparkFx.update(clock); emberFx.update(clock); vortexFx.update(clock);
+  composer.render();
+  draw2d(now);
 }
 
 function update(dt, now) {
-  const g = game;
-  g.fireOn = !g.rewinding && (g.handFire || now < g.keyFireUntil);
-  const h = g.hole;
-  h.on = !g.rewinding && (h.hand || now < h.keyUntil);
-  h.s += ((h.on ? 1 : 0) - h.s) * 0.08 * dt;
+  fire.on = !rewinding && (fire.hand || now < fire.keyUntil);
+  hole.on = !rewinding && (hole.hand || now < hole.keyUntil);
+  hole.s += ((hole.on ? 1 : 0) - hole.s) * Math.min(1, dt * 3);
 
-  if (g.rewinding) {
-    g.rewindT += dt;
-    const step = Math.max(2, Math.ceil(g.history.length / 120));
-    let snap;
-    for (let i = 0; i < step && g.history.length > 1; i++) snap = g.history.pop();
-    if (snap) g.pieces = snap.map(p => ({ ...p }));
-    for (const pt of g.particles) { pt.life -= 3 * dt; }
-    if (g.rewindT % 6 < dt) g.particles.push({ x: g.W / 2, y: g.H / 2, r: 10, kind: 'ring', life: 60, max: 60 });
-    if (g.history.length <= 1) {
-      g.pieces = (g.history.pop() || snap || g.pieces).map(p => ({ ...p }));
-      g.rewinding = false;
-      g.history = [];
-    }
+  if (rewinding) {
+    rewindT += dt;
+    rewindAcc += dt * rewindRate; let step = Math.floor(rewindAcc); rewindAcc -= step;
+    let s;
+    for (let i = 0; i < step && history.length > 1; i++) s = history.pop();
+    if (s) restore(s);
+    if (history.length <= 1) { if (history.length) restore(history.pop()); rewinding = false; }
   } else {
+    // 车流
+    for (const p of props) {
+      if (!p.drive || p.captured) continue;
+      const d = p.drive; d.s += d.dir * d.speed * dt; if (d.s > 9) d.s = -9; if (d.s < -9) d.s = 9;
+      if (d.axis === 'x') { p.obj.position.set(d.s, 0.05, d.lane); p.obj.rotation.set(0, d.dir > 0 ? Math.PI / 2 : -Math.PI / 2, 0); }
+      else { p.obj.position.set(d.lane, 0.05, d.s); p.obj.rotation.set(0, d.dir > 0 ? 0 : Math.PI, 0); }
+    }
     // 火焰
-    if (g.fireOn) {
-      const target = g.pieces[0] ? toWorld(g.pieces[0], { x: g.pieces[0].cx, y: g.pieces[0].cy }) : { x: g.W / 2, y: g.H / 2 };
-      const ang = Math.atan2(target.y - g.fireY, target.x - g.fireX);
-      for (let i = 0; i < 14; i++) {
-        const a = ang + rand(-0.22, 0.22), sp = rand(9, 17);
-        g.particles.push({ x: g.fireX + rand(-8, 8), y: g.fireY + rand(-8, 8), vx: Math.cos(a) * sp, vy: Math.sin(a) * sp, life: rand(35, 60), max: 60, kind: 'fire', size: rand(8, 16) });
+    if (fire.on) {
+      const ray = screenRay(fireScreen.x, fireScreen.y);
+      const target = new THREE.Vector3(0, hero.height * 0.55, 0);
+      const dist = ray.origin.distanceTo(target);
+      fire.src.copy(ray.at(dist * 0.42, new THREE.Vector3()));
+      const dir = target.clone().sub(fire.src).normalize();
+      for (let i = 0; i < 90; i++) {
+        const v = dir.clone().multiplyScalar(rand(7, 11)).add(new THREE.Vector3(rand(-1.3, 1.3), rand(-1.3, 1.3), rand(-1.3, 1.3)));
+        fireFx.emit(fire.src.clone().add(new THREE.Vector3(rand(-0.1, 0.1), rand(-0.1, 0.1), rand(-0.1, 0.1))), v, rand(0.5, 0.95), clock);
       }
-      g.shake = Math.max(g.shake, 3);
+      burnUniform.value = Math.min(1, burnUniform.value + dt * 0.45);
+      fireLight.position.copy(fire.src).lerp(target, 0.75);
+      fireLight.intensity = 60 + Math.random() * 30;
+      shake = Math.max(shake, 0.04);
+    } else fireLight.intensity *= 0.85;
+    if (burnUniform.value > 0.2) for (let i = 0; i < 6 * burnUniform.value; i++) {
+      const p = new THREE.Vector3(rand(-1, 1) * hero.half, rand(0.3, 0.95) * hero.height, rand(-1, 1) * hero.half);
+      if (hero.cut && p.y > hero.height * 0.5) continue;
+      fireFx.emit(p, new THREE.Vector3(rand(-0.3, 0.3), rand(0.5, 1.5), rand(-0.3, 0.3)), rand(0.4, 0.8), clock);
+      if (Math.random() < 0.3) emberFx.emit(p, new THREE.Vector3(rand(-1, 1), rand(1, 3), rand(-1, 1)), rand(1, 2.5), clock);
     }
-    // 黑洞
-    if (h.s > 0.05) {
-      g.shake = Math.max(g.shake, 4 * h.s);
-      if (h.on && Math.random() < 0.9) {
-        const a = rand(0, Math.PI * 2), r = rand(250, 600);
-        g.particles.push({ x: h.x + Math.cos(a) * r, y: h.y + Math.sin(a) * r, vx: -Math.sin(a) * 3, vy: Math.cos(a) * 3, life: 200, max: 200, kind: 'dust', size: rand(1, 2.5) });
-      }
-      for (const p of g.pieces) {
-        const c = toWorld(p, { x: p.cx, y: p.cy });
-        const dx = h.x - c.x, dy = h.y - c.y, d = Math.hypot(dx, dy) + 1;
-        if (d < 700 && h.on) {
-          p.free = true;
-          const f = Math.min(1.2, 120 / d) * h.s * (8000 / (p.area + 8000));
-          p.vx += (dx / d) * f * dt + (-dy / d) * f * 0.6 * dt; p.vy += (dy / d) * f * dt + (dx / d) * f * 0.6 * dt;
-          p.va += 0.002 * h.s * dt;
-          if (Math.random() < 0.25 * h.s) {
-            const q = toWorld(p, p.poly[Math.floor(Math.random() * p.poly.length)]);
-            g.particles.push({ x: q.x + rand(-20, 20), y: q.y + rand(-20, 20), vx: 0, vy: 0, life: 200, max: 200, kind: 'debris', size: rand(2, 5), col: Math.random() < 0.4 ? '#ffd27a' : '#5767ad' });
-          }
-        }
-      }
-    }
-    // 碎块物理
-    for (const p of g.pieces) {
-      if (!p.free) continue;
-      p.vy += 0.35 * dt * (1 - h.s * 0.9);
-      p.vx *= 0.995; p.vy *= 0.995; p.va *= 0.995;
-      if (h.s > 0.05) { p.vx *= 0.97; p.vy *= 0.97; }
-      p.dx += p.vx * dt; p.dy += p.vy * dt; p.a += p.va * dt;
-      let maxY = -1e9;
-      for (const q of p.poly) maxY = Math.max(maxY, toWorld(p, q).y);
-      if (maxY > g.groundY) {
-        p.dy -= maxY - g.groundY;
-        if (p.vy > 3) g.shake = Math.max(g.shake, p.vy * 1.2);
-        p.vy *= -0.25; p.vx *= 0.85; p.va *= 0.6;
-      }
-    }
-    g.history.push(snapshot());
-    if (g.history.length > 900) g.history.shift();
-  }
 
-  // 粒子
-  const firePts = [];
-  for (const pt of g.particles) {
-    pt.life -= dt;
-    if (pt.kind === 'ring') { pt.r += 14 * dt; continue; }
-    if (h.s > 0.05 && (pt.kind === 'dust' || pt.kind === 'debris' || pt.kind === 'spark' || pt.kind === 'fire')) {
-      const dx = h.x - pt.x, dy = h.y - pt.y, d = Math.hypot(dx, dy) + 1;
-      const f = Math.min(3, 900 / d) * h.s * 0.35;
-      pt.vx += (dx / d * f + (-dy / d) * f * 0.9) * dt; pt.vy += (dy / d * f + (dx / d) * f * 0.9) * dt;
-      pt.vx *= 0.985; pt.vy *= 0.985;
-      if (d < 22 * h.s + 6) pt.life = 0;
-    }
-    if (pt.kind === 'spark' || pt.kind === 'ember') pt.vy += 0.2 * dt;
-    if (pt.kind === 'fire') { pt.vy -= 0.12 * dt; pt.vx *= 0.97; pt.vy *= 0.97; pt.size += 0.6 * dt; firePts.push(pt); }
-    pt.x += pt.vx * dt; pt.y += pt.vy * dt;
-  }
-  // 火焰点燃建筑
-  if (firePts.length && !g.rewinding) {
-    for (const p of g.pieces) {
-      let x0 = 1e9, y0 = 1e9, x1 = -1e9, y1 = -1e9;
-      for (const q of p.poly) { const w = toWorld(p, q); x0 = Math.min(x0, w.x); y0 = Math.min(y0, w.y); x1 = Math.max(x1, w.x); y1 = Math.max(y1, w.y); }
-      for (let i = 0; i < firePts.length; i += 3) {
-        const f = firePts[i];
-        if (f.x > x0 && f.x < x1 && f.y > y0 && f.y < y1) {
-          p.burn = Math.min(1, p.burn + 0.0025);
-          f.vx *= 0.6; f.vy -= 0.8;
-          if (Math.random() < 0.08) g.particles.push({ x: f.x, y: f.y, vx: rand(-2, 2), vy: rand(-5, -1), life: rand(40, 90), max: 90, kind: 'ember', size: rand(1, 2.5) });
-        }
+    // 黑洞
+    holeGroup.visible = hole.s > 0.01;
+    if (hole.on) hole.pos.lerp(holeWorldFromScreen(holeScreen), 0.15);
+    holeGroup.position.copy(hole.pos); holeGroup.scale.setScalar(Math.max(0.001, hole.s));
+    disk.rotation.z += dt * 2.5; diskMat.uniforms.uS.value = hole.s; diskMat.uniforms.uTime.value = clock;
+    vortexFx.mat.uniforms.uCenter.value.copy(hole.pos);
+    holeLight.position.copy(hole.pos); holeLight.intensity = hole.s * 40;
+    if (hole.s > 0.05) {
+      shake = Math.max(shake, 0.03 * hole.s);
+      for (let i = 0; i < 40 * hole.s; i++) {
+        const a = rand(0, Math.PI * 2), r = rand(2, 5);
+        vortexFx.emit(new THREE.Vector3(hole.pos.x + Math.cos(a) * r, hole.pos.y + rand(-0.6, 0.6), hole.pos.z + Math.sin(a) * r), new THREE.Vector3(rand(1.5, 3), 0, 0), rand(1.2, 2.2), clock);
+      }
+      const pullObj = (obj, state, k) => {
+        const d = hole.pos.clone().sub(obj.position); const dist = d.length();
+        if (dist > 14 && !state.captured) return;
+        state.captured = true;
+        const tangent = new THREE.Vector3(-d.z, 0, d.x).normalize();
+        obj.position.addScaledVector(d.normalize(), dt * k * (2 + 10 / (dist + 0.5)) * hole.s);
+        obj.position.addScaledVector(tangent, dt * k * 3 * hole.s);
+        obj.rotateX(dt * 3); obj.rotateZ(dt * 2);
+        if (dist < 1.2) obj.scale.multiplyScalar(0.9);
+        if (obj.scale.x < 0.01) obj.visible = false;
+      };
+      if (hole.on) {
+        for (const p of props) if (p.obj.visible) pullObj(p.obj, p, 1);
+        if (hero.cut) pullObj(hero.upperPivot, hero, 0.35);
       }
     }
+
+    // 上半截滑落 / 倾倒
+    if (hero.cut && !hero.captured) {
+      hero.t += dt;
+      const pv = hero.upperPivot;
+      if (hero.t < 0.5) hero.v.addScaledVector(hero.slide, 7 * dt);
+      else { hero.v.y -= 9.8 * dt; pv.rotateOnWorldAxis(hero.w.clone().normalize(), hero.w.length() * dt); }
+      pv.position.addScaledVector(hero.v, dt);
+      pv.updateMatrixWorld(true);
+      let minY = 1e9;
+      for (const s of hero.samples) minY = Math.min(minY, s.clone().applyMatrix4(pv.matrixWorld).y);
+      if (minY < 0) {
+        pv.position.y -= minY;
+        if (hero.v.y < -2) { shake = Math.max(shake, 0.25); for (let i = 0; i < 120; i++) sparkFx.emit(new THREE.Vector3(pv.position.x + rand(-2, 2), 0.1, pv.position.z + rand(-2, 2)), new THREE.Vector3(rand(-3, 3), rand(1, 4), rand(-3, 3)), rand(0.4, 1), clock); }
+        hero.v.y *= -0.15; hero.v.x *= 0.6; hero.v.z *= 0.6; hero.w.multiplyScalar(0.6);
+      }
+    }
+    if (clock - lastSnap >= 1 / 30) { lastSnap = clock; history.push(snapshot()); if (history.length > 600) history.shift(); }
   }
-  for (const p of g.pieces) if (p.burn > 0.3 && Math.random() < p.burn * 0.15 && !g.rewinding) {
-    const q = toWorld(p, p.poly[Math.floor(Math.random() * p.poly.length)]);
-    const c = toWorld(p, { x: p.cx, y: p.cy });
-    const t = Math.random();
-    g.particles.push({ x: c.x + (q.x - c.x) * t, y: c.y + (q.y - c.y) * t, vx: rand(-0.5, 0.5), vy: rand(-2.5, -1), life: rand(25, 45), max: 45, kind: 'fire', size: rand(5, 10) });
+  if (hero.cut) {
+    hero.upperPivot.updateMatrixWorld(true);
+    for (const pl of hero.upperMaterialsPlane) pl.copy(hero.localPlane).applyMatrix4(hero.upperPivot.matrixWorld);
   }
-  g.particles = g.particles.filter(pt => pt.life > 0 && pt.x > -400 && pt.x < g.W + 400 && pt.y < g.H + 200);
-  if (g.particles.length > 2500) g.particles.splice(0, g.particles.length - 2500);
-  for (const s of g.slashes) s.t += dt;
-  g.slashes = g.slashes.filter(s => s.t < 30);
-  g.shake *= 0.88;
+  if (slashLine.visible) { slashT += dt; slashLine.material.opacity = Math.max(0, 1 - slashT * 2.5); slashLine.scale.x = slashLine.scale.y = 1 + slashT * 4; if (slashT > 0.4) slashLine.visible = false; }
+
+  // 后处理参数
+  const sp = hole.pos.clone().project(camera);
+  lensPass.uniforms.uCenter.value.set(sp.x * 0.5 + 0.5, sp.y * 0.5 + 0.5);
+  lensPass.uniforms.uAspect.value = window.innerWidth / window.innerHeight;
+  lensPass.uniforms.uRadius.value = 1.6 / camera.position.distanceTo(hole.pos);
+  lensPass.uniforms.uStrength.value = sp.z < 1 ? hole.s : 0;
+  const ra = rewinding ? 1 : Math.max(0, rewindPass.uniforms.uAmt.value - dt * 2);
+  rewindPass.uniforms.uAmt.value = ra; rewindPass.uniforms.uTime.value = clock;
+  afterimage.uniforms.damp.value = ra * 0.88;
 
   // HUD
   let spell = '无';
-  if (g.rewinding) spell = '时间倒流';
-  else if (h.on) spell = '黑洞吞噬';
-  else if (g.fireOn) spell = '烈焰冲击';
-  else if (now - g.lastCut < 900) spell = '空间斩';
-  if (spell !== g.spellText) { g.spellText = spell; $('hud-spell').textContent = spell; }
-  if ($('hud-gesture').textContent !== g.gestureText) $('hud-gesture').textContent = g.gestureText;
+  if (rewinding) spell = '时间倒流';
+  else if (hole.on) spell = '黑洞吞噬';
+  else if (fire.on) spell = '烈焰冲击';
+  else if (now - lastCut < 1000) spell = '空间斩';
+  if ($('hud-spell').textContent !== spell) $('hud-spell').textContent = spell;
+  if ($('hud-gesture').textContent !== gestureText) $('hud-gesture').textContent = gestureText;
 }
 
-function draw(now) {
-  const g = game, { W, H } = g, h = g.hole;
-  ctx.save();
-  if (g.shake > 0.5) ctx.translate(rand(-g.shake, g.shake) * 0.6, rand(-g.shake, g.shake) * 0.6);
-  ctx.drawImage(g.bg, 0, 0);
-
-  // 黑洞的引力透镜暗场
-  if (h.s > 0.02) {
-    const r = 260 * h.s;
-    const grd = ctx.createRadialGradient(h.x, h.y, 0, h.x, h.y, r * 2.2);
-    grd.addColorStop(0, `rgba(0,0,0,${0.85 * h.s})`); grd.addColorStop(0.4, `rgba(40,10,70,${0.45 * h.s})`); grd.addColorStop(1, 'rgba(0,0,0,0)');
-    ctx.fillStyle = grd; ctx.fillRect(h.x - r * 2.2, h.y - r * 2.2, r * 4.4, r * 4.4);
+// 屏幕叠加：发光手部骨架、指尖轨迹、倒流表盘
+function draw2d(now) {
+  const W = window.innerWidth, H = window.innerHeight;
+  if (fx.width !== W || fx.height !== H) { fx.width = W; fx.height = H; }
+  fctx.clearRect(0, 0, W, H);
+  if (landmarks) {
+    const P = landmarks.map(p => ({ x: (1 - p.x) * W, y: p.y * H }));
+    fctx.save();
+    fctx.shadowColor = 'rgba(90,200,255,1)'; fctx.shadowBlur = 18;
+    fctx.strokeStyle = 'rgba(150,225,255,0.85)'; fctx.lineWidth = 4; fctx.lineCap = 'round';
+    for (const [a, b] of BONES) { fctx.beginPath(); fctx.moveTo(P[a].x, P[a].y); fctx.lineTo(P[b].x, P[b].y); fctx.stroke(); }
+    for (let i = 0; i < P.length; i++) { fctx.fillStyle = [4, 8, 12, 16, 20].includes(i) ? '#ffe0a0' : '#ffffff'; fctx.beginPath(); fctx.arc(P[i].x, P[i].y, 5, 0, Math.PI * 2); fctx.fill(); }
+    fctx.restore();
   }
-
-  // 建筑碎块
-  for (const p of g.pieces) {
-    ctx.save();
-    ctx.translate(p.cx + p.dx, p.cy + p.dy); ctx.rotate(p.a); ctx.translate(-p.cx, -p.cy);
-    ctx.beginPath(); p.poly.forEach((q, i) => i ? ctx.lineTo(q.x, q.y) : ctx.moveTo(q.x, q.y)); ctx.closePath();
-    ctx.save(); ctx.clip();
-    ctx.drawImage(g.tex, 0, 0);
-    if (p.burn > 0) {
-      ctx.fillStyle = `rgba(25,8,0,${p.burn * 0.75})`; ctx.fillRect(0, 0, W, H);
-      ctx.globalCompositeOperation = 'lighter';
-      ctx.fillStyle = `rgba(255,90,20,${p.burn * (0.18 + 0.1 * Math.sin(now / 90))})`; ctx.fillRect(0, 0, W, H);
-    }
-    ctx.restore();
-    if (p.free) { ctx.strokeStyle = 'rgba(160,200,255,0.45)'; ctx.lineWidth = 1.5; ctx.stroke(); }
-    ctx.restore();
+  if (trail && trail.length > 1) {
+    fctx.save(); fctx.shadowColor = 'rgba(120,220,255,1)'; fctx.shadowBlur = 14;
+    fctx.strokeStyle = 'rgba(140,225,255,0.9)'; fctx.lineWidth = 4;
+    fctx.beginPath(); trail.forEach((p, i) => i ? fctx.lineTo(p.x, p.y) : fctx.moveTo(p.x, p.y)); fctx.stroke(); fctx.restore();
   }
-
-  // 粒子（加色混合）
-  ctx.globalCompositeOperation = 'lighter';
-  for (const pt of g.particles) {
-    const k = pt.life / pt.max;
-    if (pt.kind === 'fire') {
-      const r = pt.size;
-      const col = k > 0.7 ? `255,240,180` : k > 0.4 ? `255,150,40` : `200,50,20`;
-      const grd = ctx.createRadialGradient(pt.x, pt.y, 0, pt.x, pt.y, r);
-      grd.addColorStop(0, `rgba(${col},${0.55 * k})`); grd.addColorStop(1, `rgba(${col},0)`);
-      ctx.fillStyle = grd; ctx.fillRect(pt.x - r, pt.y - r, r * 2, r * 2);
-    } else if (pt.kind === 'spark' || pt.kind === 'ember') {
-      ctx.strokeStyle = pt.kind === 'spark' ? `rgba(190,230,255,${k})` : `rgba(255,170,60,${k})`;
-      ctx.lineWidth = pt.size; ctx.beginPath(); ctx.moveTo(pt.x, pt.y); ctx.lineTo(pt.x - pt.vx * 2, pt.y - pt.vy * 2); ctx.stroke();
-    } else if (pt.kind === 'dust') {
-      ctx.fillStyle = `rgba(200,160,255,${Math.min(1, k * 2)})`; ctx.fillRect(pt.x, pt.y, pt.size, pt.size);
-    } else if (pt.kind === 'debris') {
-      ctx.globalCompositeOperation = 'source-over';
-      ctx.fillStyle = pt.col; ctx.globalAlpha = Math.min(1, k * 2);
-      ctx.fillRect(pt.x, pt.y, pt.size, pt.size); ctx.globalAlpha = 1;
-      ctx.globalCompositeOperation = 'lighter';
-    } else if (pt.kind === 'ring') {
-      ctx.strokeStyle = `rgba(110,200,255,${k * 0.6})`; ctx.lineWidth = 3;
-      ctx.beginPath(); ctx.arc(pt.x, pt.y, pt.r, 0, Math.PI * 2); ctx.stroke();
-    }
-  }
-
-  // 黑洞本体
-  if (h.s > 0.02) {
-    const r = 46 * h.s;
-    for (let i = 0; i < 3; i++) {
-      ctx.strokeStyle = `rgba(${i === 1 ? '255,150,60' : '170,110,255'},${0.5 * h.s})`;
-      ctx.lineWidth = 6 - i * 1.5;
-      ctx.beginPath(); ctx.ellipse(h.x, h.y, r * (2.4 + i * 0.5), r * (0.7 + i * 0.15), -0.3, now / (300 + i * 120), now / (300 + i * 120) + Math.PI * 1.4); ctx.stroke();
-    }
-    const halo = ctx.createRadialGradient(h.x, h.y, r * 0.9, h.x, h.y, r * 2);
-    halo.addColorStop(0, `rgba(255,190,120,${0.9 * h.s})`); halo.addColorStop(0.3, `rgba(180,90,255,${0.5 * h.s})`); halo.addColorStop(1, 'rgba(0,0,0,0)');
-    ctx.fillStyle = halo; ctx.beginPath(); ctx.arc(h.x, h.y, r * 2, 0, Math.PI * 2); ctx.fill();
-    ctx.globalCompositeOperation = 'source-over';
-    ctx.fillStyle = '#000'; ctx.beginPath(); ctx.arc(h.x, h.y, r, 0, Math.PI * 2); ctx.fill();
-    ctx.globalCompositeOperation = 'lighter';
-  }
-
-  // 斩击光痕
-  for (const s of g.slashes) {
-    const k = 1 - s.t / 30;
-    ctx.strokeStyle = `rgba(200,235,255,${k})`; ctx.lineWidth = 10 * k + 1; ctx.lineCap = 'round';
-    ctx.shadowColor = 'rgba(120,200,255,1)'; ctx.shadowBlur = 30;
-    ctx.beginPath(); ctx.moveTo(s.a.x, s.a.y); ctx.lineTo(s.b.x, s.b.y); ctx.stroke();
-    ctx.shadowBlur = 0;
-  }
-
-  // 手指轨迹 & 手位置
-  if (g.trail && g.trail.length > 1) {
-    ctx.strokeStyle = 'rgba(120,220,255,0.8)'; ctx.lineWidth = 4;
-    ctx.beginPath(); g.trail.forEach((p, i) => i ? ctx.lineTo(p.x, p.y) : ctx.moveTo(p.x, p.y)); ctx.stroke();
-  }
-  if (g.pointer) {
-    const grd = ctx.createRadialGradient(g.pointer.x, g.pointer.y, 0, g.pointer.x, g.pointer.y, 40);
-    grd.addColorStop(0, 'rgba(160,220,255,0.9)'); grd.addColorStop(1, 'rgba(160,220,255,0)');
-    ctx.fillStyle = grd; ctx.beginPath(); ctx.arc(g.pointer.x, g.pointer.y, 40, 0, Math.PI * 2); ctx.fill();
-  }
-  ctx.globalCompositeOperation = 'source-over';
-  ctx.restore();
-
-  // 时间倒流滤镜
-  if (g.rewinding) {
-    ctx.fillStyle = 'rgba(40,120,255,0.16)'; ctx.fillRect(0, 0, W, H);
-    for (let y = (now / 4) % 6; y < H; y += 6) { ctx.fillStyle = 'rgba(150,200,255,0.05)'; ctx.fillRect(0, y, W, 2); }
-    ctx.save(); ctx.translate(W / 2, H / 2); ctx.rotate(-now / 200);
-    ctx.strokeStyle = 'rgba(150,210,255,0.6)'; ctx.lineWidth = 3;
-    for (let i = 0; i < 12; i++) { ctx.rotate(Math.PI / 6); ctx.beginPath(); ctx.moveTo(0, -120); ctx.lineTo(0, -140); ctx.stroke(); }
-    ctx.beginPath(); ctx.arc(0, 0, 150, 0, Math.PI * 2); ctx.stroke();
-    ctx.rotate(now / 80); ctx.beginPath(); ctx.moveTo(0, 0); ctx.lineTo(0, -100); ctx.stroke();
-    ctx.restore();
-    ctx.fillStyle = 'rgba(200,230,255,0.9)'; ctx.font = 'bold 48px "PingFang SC", sans-serif'; ctx.textAlign = 'center';
-    ctx.fillText('时 间 倒 流', W / 2, H / 2 + 230);
+  if (rewinding) {
+    fctx.save(); fctx.translate(W / 2, H / 2); fctx.rotate(-now / 160);
+    fctx.strokeStyle = 'rgba(170,215,255,0.7)'; fctx.lineWidth = 3; fctx.shadowColor = 'rgba(120,190,255,1)'; fctx.shadowBlur = 20;
+    for (let i = 0; i < 12; i++) { fctx.rotate(Math.PI / 6); fctx.beginPath(); fctx.moveTo(0, -130); fctx.lineTo(0, -150); fctx.stroke(); }
+    fctx.beginPath(); fctx.arc(0, 0, 160, 0, Math.PI * 2); fctx.stroke();
+    fctx.rotate(now / 60); fctx.beginPath(); fctx.moveTo(0, 0); fctx.lineTo(0, -110); fctx.stroke();
+    fctx.restore();
+    fctx.fillStyle = 'rgba(210,235,255,0.92)'; fctx.font = 'bold 46px "PingFang SC", sans-serif'; fctx.textAlign = 'center';
+    fctx.fillText('时 间 倒 流', W / 2, H / 2 + 230);
   }
 }
 
-// ---------- 输入：鼠标/键盘模拟 ----------
-let dragStart = null;
-canvas.addEventListener('mousemove', e => { game.mouse = { x: e.clientX, y: e.clientY }; });
-canvas.addEventListener('mousedown', e => { dragStart = { x: e.clientX, y: e.clientY }; });
-canvas.addEventListener('mouseup', e => {
-  if (dragStart && Math.hypot(e.clientX - dragStart.x, e.clientY - dragStart.y) > 60) {
-    game.cut(dragStart, { x: e.clientX, y: e.clientY }); game.setGestureText('鼠标拖拽');
-  }
+// ---------- 键盘 / 鼠标模拟 ----------
+let mouse = null, dragStart = null;
+const stageEl = $('stage');
+stageEl.addEventListener('mousemove', e => { mouse = { x: e.clientX, y: e.clientY }; });
+stageEl.addEventListener('mousedown', e => { dragStart = { x: e.clientX, y: e.clientY }; });
+stageEl.addEventListener('mouseup', e => {
+  if (dragStart && Math.hypot(e.clientX - dragStart.x, e.clientY - dragStart.y) > 60) { doCut(dragStart, { x: e.clientX, y: e.clientY }); gestureText = '鼠标拖拽'; }
   dragStart = null;
 });
-
-function towerCenter() {
-  const p = game.pieces[0];
-  return p ? toWorld(p, { x: p.cx, y: p.cy }) : { x: game.W / 2, y: game.H / 2 };
-}
-
 window.addEventListener('keydown', e => {
-  const now = performance.now(), g = game;
-  if (e.key === '1') {
-    const c = towerCenter(), y = c.y + rand(-0.2, 0.15) * g.H, tilt = rand(-0.18, 0.18) * g.W;
-    g.cut({ x: c.x - g.W * 0.3, y: y - tilt * 0.4 }, { x: c.x + g.W * 0.3, y: y + tilt * 0.4 });
-    g.setGestureText('按键 1：模拟横挥');
-  } else if (e.key === '2') {
-    const m = g.mouse || { x: g.W * 0.12, y: g.groundY - g.H * 0.25 };
-    g.fireX = m.x; g.fireY = m.y; g.keyFireUntil = now + 1800;
-    g.setGestureText('按键 2：模拟推掌');
-  } else if (e.key === '3') {
-    const c = towerCenter(), m = g.mouse || { x: c.x - g.W * 0.25, y: g.H * 0.3 };
-    g.hole.x = m.x; g.hole.y = m.y; g.hole.keyUntil = now + 3000;
-    g.setGestureText('按键 3：模拟握拳');
-  } else if (e.key === '4') {
-    g.rewind(); g.setGestureText('按键 4：模拟画圈');
-  } else if (e.key === 'r' || e.key === 'R') {
-    buildTower(); g.setGestureText('已重置');
-  }
+  const now = performance.now(), W = window.innerWidth, H = window.innerHeight;
+  const hs = new THREE.Vector3(0, hero.height * 0.55, 0).project(camera);
+  const hx = (hs.x * 0.5 + 0.5) * W, hy = (-hs.y * 0.5 + 0.5) * H;
+  if (e.key === '1') { const tilt = rand(-0.12, 0.12) * H; doCut({ x: hx - W * 0.3, y: hy - tilt }, { x: hx + W * 0.3, y: hy + tilt }); gestureText = '按键 1：模拟横挥'; }
+  else if (e.key === '2') { fireScreen = mouse || { x: W * 0.15, y: H * 0.62 }; fire.keyUntil = now + 2000; gestureText = '按键 2：模拟推掌'; }
+  else if (e.key === '3') { holeScreen = mouse || { x: W * 0.3, y: H * 0.32 }; hole.keyUntil = now + 3500; gestureText = '按键 3：模拟握拳'; }
+  else if (e.key === '4') { game.rewind(); gestureText = '按键 4：模拟画圈'; }
+  else if (e.key === 'r' || e.key === 'R') { resetAll(); gestureText = '已重置'; }
 });
-
-function resize() {
-  const dpr = 1;
-  game.W = canvas.width = window.innerWidth * dpr;
-  game.H = canvas.height = window.innerHeight * dpr;
-  game.groundY = game.H * 0.86;
-  game.bg = buildBackground();
-  buildTower();
+function resetAll() {
+  uncut(); burnUniform.value = 0; fireFx.clear(); sparkFx.clear(); emberFx.clear(); vortexFx.clear();
+  for (const p of props) { p.obj.position.copy(p.home.pos); p.obj.quaternion.copy(p.home.quat); p.obj.scale.copy(p.home.scale); p.obj.visible = true; p.captured = false; }
+  history.length = 0;
 }
-window.addEventListener('resize', resize);
-resize();
-requestAnimationFrame(frame);
+
+window.addEventListener('resize', () => {
+  camera.aspect = window.innerWidth / window.innerHeight; camera.updateProjectionMatrix();
+  renderer.setSize(window.innerWidth, window.innerHeight); composer.setSize(window.innerWidth, window.innerHeight);
+  for (const f of [fireFx, sparkFx, emberFx, vortexFx]) f.mat.uniforms.uScale.value = window.innerHeight / 2;
+});
 
 // ---------- 启动 ----------
 function toast(msg, ms = 6000) {
-  const t = $('toast');
-  if (!msg) { t.classList.add('hidden'); return; }
-  t.textContent = msg; t.classList.remove('hidden');
-  clearTimeout(toast._t); if (ms) toast._t = setTimeout(() => t.classList.add('hidden'), ms);
+  const t = $('toast'); t.textContent = msg; t.classList.remove('hidden');
+  clearTimeout(toast._t); toast._t = setTimeout(() => t.classList.add('hidden'), ms);
 }
+buildCity().catch(err => { console.error(err); toast('场景素材加载失败：' + err.message, 0); });
+requestAnimationFrame(tick);
+window.__game = game;
+window.__state = () => ({ ready, cut: hero.cut, burn: burnUniform.value, rewinding, history: history.length, captured: props.filter(p => p.captured).length });
 
 $('btn-mouse').addEventListener('click', () => {
   $('start').classList.add('hidden');
   $('hud-mode').textContent = '鼠标演示模式：按 1-4 触发法术';
-  game.setGestureText('键盘 / 鼠标');
+  gestureText = '键盘 / 鼠标';
 });
-
 $('btn-cam').addEventListener('click', async () => {
   $('start').classList.add('hidden');
   $('hud-mode').textContent = '正在打开摄像头…';
   const brain = new GestureBrain(game);
   try {
     $('cam-box').classList.remove('hidden');
-    await startCamera({
-      video: $('cam'), overlay: $('cam-overlay'),
-      onLandmarks: (lm, now) => brain.update(lm, now),
-      onStatus: s => { if (s) $('hud-mode').textContent = s; },
-    });
+    await startCamera({ video: $('cam'), overlay: $('cam-overlay'), onLandmarks: (lm, now) => brain.update(lm, now), onStatus: s => { if (s) $('hud-mode').textContent = s; } });
     $('hud-mode').textContent = '摄像头模式（按键 1-4 仍可用）';
   } catch (err) {
     console.warn('摄像头不可用，切换到鼠标模式：', err);
     $('cam-box').classList.add('hidden');
     $('hud-mode').textContent = '鼠标演示模式：按 1-4 触发法术';
-    game.setGestureText('键盘 / 鼠标');
+    gestureText = '键盘 / 鼠标';
     toast(`${err.message || '摄像头不可用'}，已切换到鼠标演示模式：按 1-4 触发法术，拖拽鼠标可斩切。`);
   }
 });

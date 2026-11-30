@@ -5,14 +5,22 @@
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
 <title>摄像头手势魔法</title>
 <link rel="stylesheet" href="style.css">
+<script type="importmap">
+{ "imports": {
+  "three": "https://cdn.jsdelivr.net/npm/three@0.170.0/build/three.module.js",
+  "three/addons/": "https://cdn.jsdelivr.net/npm/three@0.170.0/examples/jsm/"
+} }
+</script>
 </head>
 <body>
-<canvas id="stage"></canvas>
+<div id="stage"></div>
+<canvas id="fx2d"></canvas>
 
 <div id="hud">
   <div class="row"><span class="label">手势</span><span id="hud-gesture">等待中</span></div>
   <div class="row"><span class="label">法术</span><span id="hud-spell">无</span></div>
   <div id="hud-mode">鼠标演示模式</div>
+  <div id="hud-perf">加载场景中…</div>
 </div>
 
 <div id="cam-box" class="hidden">

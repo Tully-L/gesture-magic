@@ -40,6 +40,7 @@ export class GestureBrain {
 
   update(lm, now) {
     const g = this.game;
+    g.setLandmarks && g.setLandmarks(lm);
     if (!lm) {
       this.palmHist = []; this.tipHist = []; this.openSince = 0;
       g.setFire(false); g.setBlackHole(false);
